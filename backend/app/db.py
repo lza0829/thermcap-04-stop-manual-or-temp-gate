@@ -45,7 +45,8 @@ def init_schema(conn: sqlite3.Connection) -> None:
         CREATE TABLE IF NOT EXISTS tier_state (
           board_id INTEGER PRIMARY KEY,
           tier TEXT NOT NULL,
-          at TEXT NOT NULL
+          at TEXT NOT NULL,
+          stop_evidence_id INTEGER
         );
         CREATE TABLE IF NOT EXISTS budget (
           board_id INTEGER PRIMARY KEY,
@@ -64,7 +65,43 @@ def init_schema(conn: sqlite3.Connection) -> None:
           down_celsius REAL NOT NULL,
           cool_seconds INTEGER NOT NULL,
           write_cost INTEGER NOT NULL,
-          frozen TEXT NOT NULL DEFAULT '否'
+          frozen TEXT NOT NULL DEFAULT '否',
+          listen_mode TEXT NOT NULL DEFAULT '人工'
+        );
+        CREATE TABLE IF NOT EXISTS stop_evidence (
+          id INTEGER PRIMARY KEY,
+          board_id INTEGER NOT NULL,
+          mode TEXT NOT NULL,
+          source TEXT NOT NULL,
+          pre_max REAL NOT NULL,
+          stop_c REAL NOT NULL,
+          stop_c_text TEXT NOT NULL,
+          pre_tier TEXT NOT NULL,
+          post_tier TEXT NOT NULL,
+          manual TEXT NOT NULL,
+          payload TEXT NOT NULL,
+          payload_len INTEGER NOT NULL,
+          at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS heat_b4a (
+          id INTEGER PRIMARY KEY,
+          board_id INTEGER NOT NULL,
+          pre_max REAL NOT NULL,
+          stop_c REAL NOT NULL,
+          post_tier TEXT NOT NULL,
+          source TEXT NOT NULL,
+          manual TEXT NOT NULL,
+          at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS budget_audit (
+          id INTEGER PRIMARY KEY,
+          board_id INTEGER NOT NULL,
+          payload TEXT NOT NULL,
+          result TEXT NOT NULL,
+          deducted INTEGER NOT NULL,
+          budget_before INTEGER NOT NULL,
+          budget_after INTEGER NOT NULL,
+          at TEXT NOT NULL
         );
         CREATE TABLE IF NOT EXISTS write_log (
           id INTEGER PRIMARY KEY,
@@ -89,6 +126,7 @@ def init_schema(conn: sqlite3.Connection) -> None:
           payload TEXT NOT NULL,
           state TEXT NOT NULL,
           tier_at_start TEXT NOT NULL,
+          probe_snap TEXT NOT NULL DEFAULT '{}',
           at TEXT NOT NULL
         );
         CREATE TABLE IF NOT EXISTS events (
@@ -113,3 +151,17 @@ def init_schema(conn: sqlite3.Connection) -> None:
         );
         '''
     )
+    _migrate(conn)
+
+
+def _ensure_column(conn: sqlite3.Connection, table: str, column: str, ddl: str) -> None:
+    cols = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})")}
+    if column not in cols:
+        conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
+
+
+def _migrate(conn: sqlite3.Connection) -> None:
+    # 旧库补齐新列，保证进程拉起后四格仍可读。
+    _ensure_column(conn, "tier_state", "stop_evidence_id", "INTEGER")
+    _ensure_column(conn, "rules", "listen_mode", "TEXT NOT NULL DEFAULT '人工'")
+    _ensure_column(conn, "inflight", "probe_snap", "TEXT NOT NULL DEFAULT '{}'")

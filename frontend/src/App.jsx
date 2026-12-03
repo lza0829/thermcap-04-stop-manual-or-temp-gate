@@ -1,5 +1,6 @@
-import React from "react";
+import React, { useEffect, useState } from "react";
 import { NavLink, Route, Routes } from "react-router-dom";
+import { api } from "./api";
 import Probe from "./pages/Probe";
 import Tier from "./pages/Tier";
 import Admit from "./pages/Admit";
@@ -29,13 +30,17 @@ const links = [
 ];
 
 export default function App() {
+  const [mode, setMode] = useState("");
+  useEffect(() => {
+    api("/听法").then((d) => setMode(d.代号)).catch(() => {});
+  }, []);
   return (
     <div className="shell">
       <header className="brand">
         <div className="brand-mark">烫</div>
         <div>
           <div className="brand-name">烫限匣</div>
-          <div className="brand-sub">芯片发烫就降档限写，凉了再恢复。探温、档位、许写回执和热预算必须对得上。</div>
+          <div className="brand-sub">芯片发烫就降档限写，凉了再恢复。探温、档位、许写回执和热预算必须对得上。封面听法：{mode || "-"}。</div>
         </div>
       </header>
       <nav className="topnav">

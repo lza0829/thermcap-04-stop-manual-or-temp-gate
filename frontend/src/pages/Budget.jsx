@@ -32,6 +32,17 @@ export default function Budget() {
         <button className="primary" onClick={reset}>重置预算</button>
         <button onClick={load}>刷新</button>
       </div>
+      <div className="card" style={{ marginTop: 12 }}>
+        <h2>预算旁格 · 失败写不扣点</h2>
+        <table>
+          <thead><tr><th>结果</th><th>载荷</th><th>实扣</th><th>扣前</th><th>扣后</th><th>时间</th></tr></thead>
+          <tbody>
+            {(data?.旁格 || []).map((r) => (
+              <tr key={r.id}><td>{r.result}</td><td>{r.payload}</td><td>{r.deducted}</td><td>{r.budget_before}</td><td>{r.budget_after}</td><td>{r.at}</td></tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
     </div>
   );
 }

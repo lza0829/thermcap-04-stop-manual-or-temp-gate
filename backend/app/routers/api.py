@@ -45,6 +45,14 @@ class InflightFinishIn(BaseModel):
     success: bool = True
 
 
+class StopRequestIn(BaseModel):
+    payload: str = Field(min_length=1, max_length=64)
+
+
+class HeatB4AIn(BaseModel):
+    delta_c: float = 15.0
+
+
 @router.get("/探温")
 def list_probes():
     with db() as conn:
@@ -69,9 +77,99 @@ def set_tier_manual(body: TierIn):
         rules = th.get_rules(conn)
         if rules and rules["frozen"] == "是":
             raise HTTPException(400, "温规已冻结，拒手动改档")
+        if body.tier == "停写":
+            # 进停写必须留旁证，走与请求停写同一条口，不留无声停写。
+            ok, data = th.request_stop(conn, bid, "手动")
+            th.refresh_verify(conn, bid)
+            return {**data, "板芯": bid}
         th.set_tier(conn, bid, body.tier, "手动")
         th.refresh_verify(conn, bid)
         return {"板芯": bid, "档位": body.tier}
+
+
+@router.get("/听法")
+def get_listen_mode():
+    with db() as conn:
+        return {"代号": th.listen_mode(conn)}
+
+
+@router.post("/档位/请求停写")
+def request_stop(body: StopRequestIn):
+    with db() as conn:
+        bid = th.active_board_id(conn)
+        rules = th.get_rules(conn)
+        if rules and rules["frozen"] == "是":
+            raise HTTPException(400, "温规已冻结，拒请求停写")
+        ok, data = th.request_stop(conn, bid, body.payload)
+        th.refresh_verify(conn, bid)
+        return data
+
+
+@router.get("/停阈册")
+def list_stop_book():
+    with db() as conn:
+        bid = th.active_board_id(conn)
+        rows = conn.execute(
+            "SELECT * FROM stop_evidence WHERE board_id=? ORDER BY id DESC", (bid,)
+        ).fetchall()
+        book = []
+        for r in rows:
+            d = row_dict(r)
+            d["四格"] = {
+                "请求前最高": d["pre_max"],
+                "停写阈": d["stop_c"],
+                "请求后档名": d["post_tier"],
+                "人工旁证": d["manual"],
+            }
+            book.append(d)
+        state = th.stop_state(conn, bid)
+        return {
+            "板芯": bid,
+            "听法": th.listen_mode(conn),
+            "册": book,
+            "未达阈已停写": state["未达阈已停写"],
+            "暴露": state["暴露"],
+        }
+
+
+@router.get("/停写收束")
+def stop_closing():
+    with db() as conn:
+        bid = th.active_board_id(conn)
+        state = th.stop_state(conn, bid)
+        ev = state["停写旁证"]
+        heat = conn.execute(
+            "SELECT * FROM heat_b4a WHERE board_id=? ORDER BY id DESC LIMIT 1", (bid,)
+        ).fetchone()
+        last_ding = conn.execute(
+            "SELECT * FROM write_log WHERE board_id=? AND payload='丁' ORDER BY id DESC LIMIT 1",
+            (bid,),
+        ).fetchone()
+        if ev:
+            four = {
+                "请求前最高": ev["pre_max"],
+                "停写阈": ev["stop_c"],
+                "请求后档名": ev["post_tier"],
+                "人工旁证": ev["manual"],
+            }
+        else:
+            four = {
+                "请求前最高": state["最高"],
+                "停写阈": state["停写阈"],
+                "请求后档名": state["档位"],
+                "人工旁证": "未见",
+            }
+        return {
+            "板芯": bid,
+            "听法": th.listen_mode(conn),
+            "人工旁证": "有" if ev and ev["manual"] == "有" else "未见",
+            "灰签": "有" if heat else "无",
+            "灰签袋": "升温4甲" if heat else "",
+            "停写丁": (last_ding["result"] if last_ding else "无回执"),
+            "四格": four,
+            "未达阈已停写": state["未达阈已停写"],
+            "停写阈原文": (ev["stop_c_text"] if ev else f"{state['停写阈']:.1f}"),
+        }
 
 
 @router.get("/许写")
@@ -93,6 +191,7 @@ def do_write(body: WriteIn):
         bid = th.active_board_id(conn)
         tier = th.get_tier(conn, bid)
         left, _cap = th.get_budget(conn, bid)
+        before = left
         rules = th.get_rules(conn)
         cost = int(rules["write_cost"]) if rules else 5
         result = "成功"
@@ -118,6 +217,13 @@ def do_write(body: WriteIn):
             "VALUES (?,?,?,?,?,?)",
             (bid, body.payload, result, tier, left if result.startswith("成功") else left, now()),
         )
+        # 预算旁格：失败写不扣点必须可核（记扣前/扣后/实扣）。
+        conn.execute(
+            "INSERT INTO budget_audit(board_id, payload, result, deducted, budget_before, budget_after, at) "
+            "VALUES (?,?,?,?,?,?,?)",
+            (bid, body.payload, result, before - left if result.startswith("成功") else 0,
+             before, left, now()),
+        )
         th.add_event(conn, bid, "许写", f"{result}|{body.payload}")
         th.refresh_verify(conn, bid)
         return {"结果": result, "档位": tier, "预算余": left}
@@ -137,6 +243,7 @@ def list_load():
 def load_up(body: LoadIn):
     with db() as conn:
         bid = th.active_board_id(conn)
+        pre_max = th.max_probe_c(conn, bid)
         delta = float(body.delta_c)
         conn.execute(
             "UPDATE probes SET celsius = celsius + ?, at=? WHERE board_id=? AND alive='是'",
@@ -147,7 +254,7 @@ def load_up(body: LoadIn):
             (bid, "加压", delta, "成功", now()),
         )
         th.add_event(conn, bid, "加压", f"+{delta}")
-        th.maybe_auto_tier(conn, bid)
+        th.maybe_auto_tier(conn, bid, pre_max)
         # start cool clock if heated
         cool_sec = int(th.get_rules(conn)["cool_seconds"])
         conn.execute(
@@ -207,7 +314,10 @@ def get_budget():
     with db() as conn:
         bid = th.active_board_id(conn)
         left, cap = th.get_budget(conn, bid)
-        return {"板芯": bid, "余量": left, "上限": cap}
+        audit = conn.execute(
+            "SELECT * FROM budget_audit WHERE board_id=? ORDER BY id DESC LIMIT 20", (bid,)
+        ).fetchall()
+        return {"板芯": bid, "余量": left, "上限": cap, "旁格": [row_dict(r) for r in audit]}
 
 
 @router.post("/预算/重置")
@@ -297,16 +407,17 @@ def inflight_start(body: InflightIn):
     with db() as conn:
         bid = th.active_board_id(conn)
         tier = th.get_tier(conn, bid)
+        pre_max = th.max_probe_c(conn, bid)
         cur = conn.execute(
             "SELECT id FROM inflight WHERE board_id=? AND state='在途' LIMIT 1", (bid,)
         ).fetchone()
         if cur:
             raise HTTPException(400, "已有半烫在途")
         conn.execute(
-            "INSERT INTO inflight(board_id, payload, state, tier_at_start, at) VALUES (?,?,?,?,?)",
-            (bid, body.payload, "在途", tier, now()),
+            "INSERT INTO inflight(board_id, payload, state, tier_at_start, probe_snap, at) VALUES (?,?,?,?,?,?)",
+            (bid, body.payload, "在途", tier, th.probe_snapshot(conn, bid), now()),
         )
-        th.add_event(conn, bid, "半烫开始", body.payload)
+        th.add_event(conn, bid, "半烫开始", f"{body.payload}|起档{tier}|最高{pre_max:.1f}")
         th.refresh_verify(conn, bid)
         row = conn.execute(
             "SELECT * FROM inflight WHERE board_id=? AND state='在途'", (bid,)
@@ -344,11 +455,27 @@ def inflight_finish(body: InflightFinishIn):
                     "ON CONFLICT(board_id, key) DO UPDATE SET value=excluded.value",
                     (bid, "样本", row["payload"]),
                 )
+                conn.execute(
+                    "INSERT INTO budget_audit(board_id, payload, result, deducted, budget_before, budget_after, at) "
+                    "VALUES (?,?,?,?,?,?,?)",
+                    (bid, row["payload"], "成功收口", cost, left, left - cost, now()),
+                )
                 state = "成功收口"
                 detail = f"起档{row['tier_at_start']}|现档{tier_now}"
         else:
+            # 回退：把档位与探温一起退回起档快照，不让半截改档留下错账。
+            snap = row["probe_snap"] if "probe_snap" in row.keys() else "{}"
+            restored = th.restore_probe_snapshot(conn, bid, snap)
+            th.set_tier(conn, bid, row["tier_at_start"], "半烫回退")
             state = "回退"
-            detail = "主动失败"
+            detail = f"起档{row['tier_at_start']}|回退{restored}探头"
+        if state != "成功收口":
+            after = th.get_budget(conn, bid)[0]
+            conn.execute(
+                "INSERT INTO budget_audit(board_id, payload, result, deducted, budget_before, budget_after, at) "
+                "VALUES (?,?,?,?,?,?,?)",
+                (bid, row["payload"], state, 0, after, after, now()),
+            )
         conn.execute("UPDATE inflight SET state=? WHERE id=?", (state, body.id))
         th.add_event(conn, bid, "半烫收口", f"{state}|{detail}")
         th.refresh_verify(conn, bid)
@@ -363,12 +490,75 @@ def get_verify():
         rows = conn.execute(
             "SELECT * FROM verify_proj WHERE board_id=? ORDER BY id", (bid,)
         ).fetchall()
+        state = th.stop_state(conn, bid)
         return {
             "板芯": bid,
+            "听法": th.listen_mode(conn),
             "投影": [row_dict(r) for r in rows],
             "档位": th.get_tier(conn, bid),
             "最高": th.max_probe_c(conn, bid),
+            "停写阈": state["停写阈"],
             "预算": th.get_budget(conn, bid),
+            "停写旁证": state["停写旁证"],
+            "未达阈已停写": state["未达阈已停写"],
+            "暴露": state["暴露"],
+        }
+
+
+@router.get("/升温4甲")
+def get_heat_b4a():
+    with db() as conn:
+        bid = th.active_board_id(conn)
+        rows = conn.execute(
+            "SELECT * FROM heat_b4a WHERE board_id=? ORDER BY id DESC", (bid,)
+        ).fetchall()
+        return {
+            "板芯": bid,
+            "袋": "升温4甲",
+            "甲": "升温4",
+            "听法": th.listen_mode(conn),
+            "灰签": "有" if rows else "无",
+            "册": [row_dict(r) for r in rows],
+        }
+
+
+@router.post("/负载/升温4甲")
+def heat_b4a(body: HeatB4AIn):
+    with db() as conn:
+        bid = th.active_board_id(conn)
+        rules = th.get_rules(conn)
+        pre_max = th.max_probe_c(conn, bid)
+        stop_c = th.stop_threshold(rules)
+        delta = max(0.0, float(body.delta_c))
+        # 夹具必须真的跨过停写阈；否则不算升温4甲。
+        if pre_max + delta < stop_c:
+            raise HTTPException(400, "未跨停写阈，不算升温4甲")
+        conn.execute(
+            "UPDATE probes SET celsius = celsius + ?, at=? WHERE board_id=? AND alive='是'",
+            (delta, now(), bid),
+        )
+        conn.execute(
+            "INSERT INTO load_log(board_id, action, delta_c, result, at) VALUES (?,?,?,?,?)",
+            (bid, "升温4甲", delta, "成功", now()),
+        )
+        th.maybe_auto_tier(conn, bid, pre_max)
+        post = th.get_tier(conn, bid)
+        if post != "停写":
+            raise HTTPException(400, "升温4甲未进停写，夹具异常")
+        th.refresh_verify(conn, bid)
+        row = conn.execute(
+            "SELECT * FROM heat_b4a WHERE board_id=? ORDER BY id DESC LIMIT 1", (bid,)
+        ).fetchone()
+        return {
+            "板芯": bid,
+            "袋": "升温4甲",
+            "甲": "升温4",
+            "口径": "温规自动升档",
+            "请求前最高": pre_max,
+            "停写阈": stop_c,
+            "档位": post,
+            "旁证": row_dict(row)["manual"] if row else "未见",
+            "记录": row_dict(row),
         }
 
 
